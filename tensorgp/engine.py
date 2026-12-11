@@ -1183,6 +1183,8 @@ class Engine:
                  min_overall_size=None,
                  max_overall_size=None,
                  lock_dynamic_limit=False,
+                 incremental_min_delta=-1,
+                 incremental_max_delta=1,
 
                  domain_mode='clip',
                  replace_mode='dynamic_arities',
@@ -1202,7 +1204,8 @@ class Engine:
                  save_graphics=True,
                  show_graphics=False,
                  save_image_best=True,
-                 save_image_pop=True,
+                 save_image_pop=False,
+                 best_image_keep_every=None,
                  save_to_file=10,
                  save_to_file_image=None,
                  save_to_file_log=None,
@@ -1286,7 +1289,7 @@ class Engine:
         self.do_bgr = do_bgr
         self.reeval_elite = reeval_elite
 
-        if bloat_control not in ['very heavy', 'heavy', 'weak']:  # add full_dynamic_size, dynamic_size
+        if bloat_control not in ['very heavy', 'heavy', 'weak', 'incremental']:  # add full_dynamic_size, dynamic_size
             bloat_control = 'off'
         self.bloat_control = bloat_control
 
@@ -1307,11 +1310,11 @@ class Engine:
         self.uniform_scalar_prob = uniform_scalar_prob
         self.max_retries = max_retries if max_retries != 0 else 10
 
-        if self.bloat_control in ['very heavy', 'heavy', 'weak']:
+        if self.bloat_control in ['very heavy', 'heavy', 'weak', 'incremental']:
             self.max_init_depth = 5 if (max_init_depth is None) else max_init_depth
             self.min_init_depth = 2 if (min_init_depth is None) else min_init_depth
             if self.max_init_depth < self.min_init_depth: self.max_init_depth, self.min_init_depth = self.min_init_depth, self.max_init_depth
-            self.max_tree_depth = self.max_init_depth
+            self.max_tree_depth = max_tree_depth  # respect the user's max_tree_depth (was overwritten by max_init_depth)
             self.min_tree_depth = self.min_init_depth
         else:
             self.min_tree_depth = min_tree_depth
@@ -1332,6 +1335,8 @@ class Engine:
                                                                                            max_overall_dynamic_limit)
         if self.min_overall_size > self.max_overall_size: self.min_overall_size, self.max_overall_size = self.max_overall_size, self.min_overall_size
         self.lock_dynamic_limit = lock_dynamic_limit
+        self.incremental_min_delta = int(incremental_min_delta)
+        self.incremental_max_delta = int(incremental_max_delta)
 
         self.stats_file_path = stats_file_path
         self.graphics_file_path = graphics_file_path
@@ -1368,6 +1373,7 @@ class Engine:
             self.save_bests = False
             self.save_bests_overall = False
             self.save_image_pop = False
+            self.best_image_keep_every = None
             self.interface = []
             self.fixed_path = []
             self.experiment = []
@@ -1401,6 +1407,8 @@ class Engine:
 
 
         self.save_state = 0
+        self.best_image_keep_every = None if (best_image_keep_every is None or best_image_keep_every <= 0) else int(
+            best_image_keep_every)
         self.last_stop = 0
 
         if mutation_funcs is None or mutation_funcs == []:
@@ -2083,6 +2091,14 @@ class Engine:
                                                  dim=self.dimensionality,
                                                  best_o=self.best_overall,
                                                  debug=False if (self.debug == 0) else True)
+        # move evaluated tensors off the GPU and release cached memory (avoids GPU memory leaks)
+        for ind in population:
+            tens = ind.get('tensor')
+            if isinstance(tens, torch.Tensor) and tens.is_cuda:
+                ind['tensor'] = tens.detach().cpu()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        del tensors
         fitness_time = time.time() - _s
 
         # Timers
@@ -2335,6 +2351,37 @@ class Engine:
             tensor=copy.copy(ind['tensor']), weights=ind['weights']
         )
 
+    def _release_tensor_refs(self, individual, visited=None, keep_tensor=False, keep_ids=None):
+        # Drop references to tensors of ancestors (and move kept tensors to CPU) so that
+        # parent chains do not keep old generations alive in GPU memory.
+        if visited is None:
+            visited = set()
+        ident = id(individual)
+        if ident in visited:
+            return
+        visited.add(ident)
+        tensor_ref = individual.get('tensor')
+        if isinstance(tensor_ref, torch.Tensor):
+            if tensor_ref.is_cuda:
+                individual['tensor'] = tensor_ref.detach().cpu()
+            elif not keep_tensor:
+                individual['tensor'] = None
+        elif tensor_ref not in (None, []):
+            if not keep_tensor:
+                individual['tensor'] = None
+        parents = list(individual.get('parents', []))
+        for parent in parents:
+            if isinstance(parent, dict):
+                parent_keep = keep_tensor or (keep_ids is not None and id(parent) in keep_ids)
+                self._release_tensor_refs(parent, visited, keep_tensor=parent_keep, keep_ids=keep_ids)
+        individual['parents'] = []
+
+    def _release_population_tensors(self):
+        visited = set()
+        keep_ids = {id(ind) for ind in self.population}
+        for ind in self.population:
+            self._release_tensor_refs(ind, visited, keep_tensor=True, keep_ids=keep_ids)
+
     def run(self, stop_value=10, start_from_last_pop=True):
 
         if not self.minimal_print:
@@ -2387,6 +2434,8 @@ class Engine:
 
             # save bests
             self.save_best()
+            self.save_pop(population=self.population)
+            self._release_population_tensors()
 
 
             # write first gen data
@@ -2438,11 +2487,14 @@ class Engine:
             retrie_cnt = []
 
             #print_population(self.population, best=self.best, print_expr=True, msg="before torunament")
+            if self.debug >= 4:
+                print("[DEBUG]:\tDynamic limit: " + str(self.dynamic_limit) + ", max tree depth: " + str(self.max_tree_depth))
 
             for current_individual in range(self.population_size - self.elitism):
 
                 rcnt = 0
-                if self.bloat_control == "off":
+                # once the dynamic limit reaches max_tree_depth, retry up to max_retries times (as with bloat control off)
+                if (self.bloat_control == "off") or (self.dynamic_limit >= self.max_tree_depth):
                     member_depth = float('inf')
 
                     while member_depth > self.max_tree_depth and rcnt < self.max_retries:
@@ -2459,14 +2511,49 @@ class Engine:
 
                     retrie_cnt.append(rcnt)
                 else:
-                    indiv_temp, _, plist = self.selection()
-                    member_depth, member_nodes = indiv_temp.get_depth()
+                    if self.bloat_control == 'incremental':
+                        depth_mode = self.bloat_mode == 'depth'
+                        upper_bound = min(self.max_tree_depth, self.dynamic_limit + self.incremental_max_delta)
+                        lower_bound = max(self.dynamic_limit + self.incremental_min_delta, self.initial_dynamic_limit)
+
+                        lower_int = math.ceil(lower_bound)
+                        upper_int = math.floor(upper_bound)
+
+                        if lower_int > upper_int:  # window outside [initial_dynamic_limit, max_tree_depth]: use the lower value
+                            limit_value = int(math.floor(min(lower_bound, upper_bound)))
+                        elif lower_int == upper_int:
+                            limit_value = lower_int
+                        else:
+                            limit_value = self.engine_rng.randint(lower_int, upper_int)
+                        rcnt = 0
+                        indiv_temp = None
+                        parent = None
+                        plist = []
+                        while rcnt < self.max_retries:
+                            cand, parent, plist = self.selection()
+                            candidate_depth, candidate_nodes = cand.get_depth()
+                            candidate_size = candidate_depth if depth_mode else candidate_nodes
+                            if candidate_size <= limit_value:
+                                indiv_temp = cand
+                                member_depth = candidate_depth
+                                member_nodes = candidate_nodes
+                                break
+                            rcnt += 1
+                        if indiv_temp is None:
+                            indiv_temp = parent['tree']
+                            member_depth = parent['depth']
+                            member_nodes = parent['nodes']
+                            if plist is None or len(plist) == 0:
+                                plist = [parent]
+                    else:
+                        indiv_temp, _, plist = self.selection()
+                        member_depth, member_nodes = indiv_temp.get_depth()
                 temp_population.append(
                     new_individual(indiv_temp, fitness=0, depth=member_depth, nodes=member_nodes, valid=False,
                                    parents=plist))
                 if self.debug > 10: print("Individual " + str(indiv_temp) + ": " + indiv_temp.get_str())
 
-            # Print average retrie count
+            # Print average retry count
             if self.debug >= 4:
                 rstd = np.average(np.array(retrie_cnt))
                 print("[DEBUG]:\tAverage evolutionary ops retries for generation " + str(
@@ -2533,13 +2620,14 @@ class Engine:
                                     (self.objective != 'minimizing') and (fitnessind > best_fit)):
                                 best_fit = fitnessind
 
-                            if (self.bloat_control == 'very heavy') or (
-                                    (self.bloat_control == 'heavy') and (sizeind >= self.initial_dynamic_limit)):
+                                # only update the dynamic limit when the individual improves the best fitness
+                                if (self.bloat_control == 'very heavy') or (
+                                        self.bloat_control in ['heavy', 'incremental'] and (sizeind >= self.initial_dynamic_limit)):
 
-                                if self.lock_dynamic_limit:
-                                    temp_limit = sizeind
-                                else:
-                                    self.dynamic_limit = sizeind
+                                    if self.lock_dynamic_limit:
+                                        temp_limit = sizeind
+                                    else:
+                                        self.dynamic_limit = sizeind
 
                         if sizeind > self.dynamic_limit and (
                                 (self.objective == 'minimizing') and (fitnessind < best_fit)) or (
@@ -2589,6 +2677,8 @@ class Engine:
                 self.best_overall = self.deep_shallow_copy(self.best)
 
             self.save_best()
+            self.save_pop(population=self.population)
+            self._release_population_tensors()
 
             # update engine time
             self.update_engine_time()
@@ -2732,6 +2822,47 @@ class Engine:
             fn = self.experiment.bests_directory + "best_gen" + str(self.current_generation).zfill(5)
             save_image(self.best['tensor'], 0, fn, self.target_dims, BGR=self.do_bgr,
                        extension=self.image_extension)
+            self._prune_best_images(self.current_generation)
+
+    def _prune_best_images(self, latest_generation):
+        keep_every = self.best_image_keep_every
+        if not keep_every:
+            return
+        bests_dir = getattr(self.experiment, 'bests_directory', None)
+        if not bests_dir or not os.path.isdir(bests_dir):
+            return
+        try:
+            entries = []
+            for name in os.listdir(bests_dir):
+                match = re.search(r"best_gen(\d+)_ind\d+", name)
+                if not match:
+                    continue
+                entries.append((int(match.group(1)), name))
+        except OSError:
+            return
+
+        if len(entries) <= 2:
+            return
+
+        entries.sort()
+        keep_gens = {entries[0][0], entries[-1][0], latest_generation}
+        last_checkpoint = (latest_generation // keep_every) * keep_every
+        for gen, _ in entries:
+            if gen % keep_every == 0:
+                keep_gens.add(gen)
+            elif gen > last_checkpoint:
+                keep_gens.add(gen)
+
+        keep_gens = {gen for gen, _ in entries if gen in keep_gens}
+        if len(keep_gens) == len(entries):
+            return
+
+        for gen, name in entries:
+            if gen not in keep_gens:
+                try:
+                    os.remove(os.path.join(bests_dir, name))
+                except OSError:
+                    pass
 
     def save_pop(self, population):
 

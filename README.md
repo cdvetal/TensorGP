@@ -558,6 +558,24 @@ These are the possible parameters for the `Engine()` initialization.
   > 
   > Save a graphical representation for the depth and fitness evolution of individuals throughout across generations.
 
+  >**save_image_pop** (default=`False`): boolean, optional
+  >
+  > Save the images of the whole population every `save_to_file` generations (and in the last generation), in `images/all/generation_XXXXX/`.
+
+  >**best_image_keep_every** (default=`None`): integer or `None`, optional
+  >
+  > If set to `N > 0`, only keep the best-individual images of every `N` generations (plus the first and the most recent ones), deleting the others as the run progresses. `None` keeps all of them.
+
+  >**bloat_control** (default=`'off'`): `'off'`, `'weak'`, `'heavy'`, `'very heavy'` or `'incremental'`, optional
+  >
+  > Dynamic limit used to control bloat. With `'off'`, offspring deeper than `max_tree_depth` are rejected and the operators retried up to `max_retries` times.
+  > The other modes start with a dynamic limit (in depth or nodes, see `bloat_mode`) that is raised when a larger individual improves the best fitness; `max_tree_depth` is always the hard limit.
+  > `'incremental'` draws, for each offspring, a limit in the window `[dynamic_limit + incremental_min_delta, dynamic_limit + incremental_max_delta]`, bounded by the initial dynamic limit and `max_tree_depth`.
+
+  >**incremental_min_delta** / **incremental_max_delta** (default=`-1` / `1`): integers, optional
+  >
+  > Window around the dynamic limit used by `bloat_control='incremental'`.
+
   >**device** (default=`/cpu:0`): string, optional
   > 
   > Device with which to run the evaluation phase of individuals.
