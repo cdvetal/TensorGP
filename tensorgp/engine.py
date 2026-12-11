@@ -1202,7 +1202,7 @@ class Engine:
                  save_graphics=True,
                  show_graphics=False,
                  save_image_best=True,
-                 save_image_pop=True,
+                 save_image_pop=False,
                  save_to_file=10,
                  save_to_file_image=None,
                  save_to_file_log=None,
@@ -2083,6 +2083,14 @@ class Engine:
                                                  dim=self.dimensionality,
                                                  best_o=self.best_overall,
                                                  debug=False if (self.debug == 0) else True)
+        # move evaluated tensors off the GPU and release cached memory (avoids GPU memory leaks)
+        for ind in population:
+            tens = ind.get('tensor')
+            if isinstance(tens, torch.Tensor) and tens.is_cuda:
+                ind['tensor'] = tens.detach().cpu()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        del tensors
         fitness_time = time.time() - _s
 
         # Timers
@@ -2335,6 +2343,37 @@ class Engine:
             tensor=copy.copy(ind['tensor']), weights=ind['weights']
         )
 
+    def _release_tensor_refs(self, individual, visited=None, keep_tensor=False, keep_ids=None):
+        # Drop references to tensors of ancestors (and move kept tensors to CPU) so that
+        # parent chains do not keep old generations alive in GPU memory.
+        if visited is None:
+            visited = set()
+        ident = id(individual)
+        if ident in visited:
+            return
+        visited.add(ident)
+        tensor_ref = individual.get('tensor')
+        if isinstance(tensor_ref, torch.Tensor):
+            if tensor_ref.is_cuda:
+                individual['tensor'] = tensor_ref.detach().cpu()
+            elif not keep_tensor:
+                individual['tensor'] = None
+        elif tensor_ref not in (None, []):
+            if not keep_tensor:
+                individual['tensor'] = None
+        parents = list(individual.get('parents', []))
+        for parent in parents:
+            if isinstance(parent, dict):
+                parent_keep = keep_tensor or (keep_ids is not None and id(parent) in keep_ids)
+                self._release_tensor_refs(parent, visited, keep_tensor=parent_keep, keep_ids=keep_ids)
+        individual['parents'] = []
+
+    def _release_population_tensors(self):
+        visited = set()
+        keep_ids = {id(ind) for ind in self.population}
+        for ind in self.population:
+            self._release_tensor_refs(ind, visited, keep_tensor=True, keep_ids=keep_ids)
+
     def run(self, stop_value=10, start_from_last_pop=True):
 
         if not self.minimal_print:
@@ -2387,6 +2426,8 @@ class Engine:
 
             # save bests
             self.save_best()
+            self.save_pop(population=self.population)
+            self._release_population_tensors()
 
 
             # write first gen data
@@ -2589,6 +2630,8 @@ class Engine:
                 self.best_overall = self.deep_shallow_copy(self.best)
 
             self.save_best()
+            self.save_pop(population=self.population)
+            self._release_population_tensors()
 
             # update engine time
             self.update_engine_time()
