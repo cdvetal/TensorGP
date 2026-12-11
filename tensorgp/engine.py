@@ -1311,7 +1311,7 @@ class Engine:
             self.max_init_depth = 5 if (max_init_depth is None) else max_init_depth
             self.min_init_depth = 2 if (min_init_depth is None) else min_init_depth
             if self.max_init_depth < self.min_init_depth: self.max_init_depth, self.min_init_depth = self.min_init_depth, self.max_init_depth
-            self.max_tree_depth = self.max_init_depth
+            self.max_tree_depth = max_tree_depth  # respect the user's max_tree_depth (was overwritten by max_init_depth)
             self.min_tree_depth = self.min_init_depth
         else:
             self.min_tree_depth = min_tree_depth
@@ -2479,11 +2479,14 @@ class Engine:
             retrie_cnt = []
 
             #print_population(self.population, best=self.best, print_expr=True, msg="before torunament")
+            if self.debug >= 4:
+                print("[DEBUG]:\tDynamic limit: " + str(self.dynamic_limit) + ", max tree depth: " + str(self.max_tree_depth))
 
             for current_individual in range(self.population_size - self.elitism):
 
                 rcnt = 0
-                if self.bloat_control == "off":
+                # once the dynamic limit reaches max_tree_depth, retry up to max_retries times (as with bloat control off)
+                if (self.bloat_control == "off") or (self.dynamic_limit >= self.max_tree_depth):
                     member_depth = float('inf')
 
                     while member_depth > self.max_tree_depth and rcnt < self.max_retries:
@@ -2507,7 +2510,7 @@ class Engine:
                                    parents=plist))
                 if self.debug > 10: print("Individual " + str(indiv_temp) + ": " + indiv_temp.get_str())
 
-            # Print average retrie count
+            # Print average retry count
             if self.debug >= 4:
                 rstd = np.average(np.array(retrie_cnt))
                 print("[DEBUG]:\tAverage evolutionary ops retries for generation " + str(
@@ -2574,13 +2577,14 @@ class Engine:
                                     (self.objective != 'minimizing') and (fitnessind > best_fit)):
                                 best_fit = fitnessind
 
-                            if (self.bloat_control == 'very heavy') or (
-                                    (self.bloat_control == 'heavy') and (sizeind >= self.initial_dynamic_limit)):
+                                # only update the dynamic limit when the individual improves the best fitness
+                                if (self.bloat_control == 'very heavy') or (
+                                        (self.bloat_control == 'heavy') and (sizeind >= self.initial_dynamic_limit)):
 
-                                if self.lock_dynamic_limit:
-                                    temp_limit = sizeind
-                                else:
-                                    self.dynamic_limit = sizeind
+                                    if self.lock_dynamic_limit:
+                                        temp_limit = sizeind
+                                    else:
+                                        self.dynamic_limit = sizeind
 
                         if sizeind > self.dynamic_limit and (
                                 (self.objective == 'minimizing') and (fitnessind < best_fit)) or (
