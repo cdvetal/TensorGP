@@ -1205,6 +1205,7 @@ class Engine:
                  show_graphics=False,
                  save_image_best=True,
                  save_image_pop=False,
+                 best_image_keep_every=None,
                  save_to_file=10,
                  save_to_file_image=None,
                  save_to_file_log=None,
@@ -1372,6 +1373,7 @@ class Engine:
             self.save_bests = False
             self.save_bests_overall = False
             self.save_image_pop = False
+            self.best_image_keep_every = None
             self.interface = []
             self.fixed_path = []
             self.experiment = []
@@ -1405,6 +1407,8 @@ class Engine:
 
 
         self.save_state = 0
+        self.best_image_keep_every = None if (best_image_keep_every is None or best_image_keep_every <= 0) else int(
+            best_image_keep_every)
         self.last_stop = 0
 
         if mutation_funcs is None or mutation_funcs == []:
@@ -2818,6 +2822,47 @@ class Engine:
             fn = self.experiment.bests_directory + "best_gen" + str(self.current_generation).zfill(5)
             save_image(self.best['tensor'], 0, fn, self.target_dims, BGR=self.do_bgr,
                        extension=self.image_extension)
+            self._prune_best_images(self.current_generation)
+
+    def _prune_best_images(self, latest_generation):
+        keep_every = self.best_image_keep_every
+        if not keep_every:
+            return
+        bests_dir = getattr(self.experiment, 'bests_directory', None)
+        if not bests_dir or not os.path.isdir(bests_dir):
+            return
+        try:
+            entries = []
+            for name in os.listdir(bests_dir):
+                match = re.search(r"best_gen(\d+)_ind\d+", name)
+                if not match:
+                    continue
+                entries.append((int(match.group(1)), name))
+        except OSError:
+            return
+
+        if len(entries) <= 2:
+            return
+
+        entries.sort()
+        keep_gens = {entries[0][0], entries[-1][0], latest_generation}
+        last_checkpoint = (latest_generation // keep_every) * keep_every
+        for gen, _ in entries:
+            if gen % keep_every == 0:
+                keep_gens.add(gen)
+            elif gen > last_checkpoint:
+                keep_gens.add(gen)
+
+        keep_gens = {gen for gen, _ in entries if gen in keep_gens}
+        if len(keep_gens) == len(entries):
+            return
+
+        for gen, name in entries:
+            if gen not in keep_gens:
+                try:
+                    os.remove(os.path.join(bests_dir, name))
+                except OSError:
+                    pass
 
     def save_pop(self, population):
 
