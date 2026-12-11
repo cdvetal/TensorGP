@@ -1183,6 +1183,8 @@ class Engine:
                  min_overall_size=None,
                  max_overall_size=None,
                  lock_dynamic_limit=False,
+                 incremental_min_delta=-1,
+                 incremental_max_delta=1,
 
                  domain_mode='clip',
                  replace_mode='dynamic_arities',
@@ -1286,7 +1288,7 @@ class Engine:
         self.do_bgr = do_bgr
         self.reeval_elite = reeval_elite
 
-        if bloat_control not in ['very heavy', 'heavy', 'weak']:  # add full_dynamic_size, dynamic_size
+        if bloat_control not in ['very heavy', 'heavy', 'weak', 'incremental']:  # add full_dynamic_size, dynamic_size
             bloat_control = 'off'
         self.bloat_control = bloat_control
 
@@ -1307,7 +1309,7 @@ class Engine:
         self.uniform_scalar_prob = uniform_scalar_prob
         self.max_retries = max_retries if max_retries != 0 else 10
 
-        if self.bloat_control in ['very heavy', 'heavy', 'weak']:
+        if self.bloat_control in ['very heavy', 'heavy', 'weak', 'incremental']:
             self.max_init_depth = 5 if (max_init_depth is None) else max_init_depth
             self.min_init_depth = 2 if (min_init_depth is None) else min_init_depth
             if self.max_init_depth < self.min_init_depth: self.max_init_depth, self.min_init_depth = self.min_init_depth, self.max_init_depth
@@ -1332,6 +1334,8 @@ class Engine:
                                                                                            max_overall_dynamic_limit)
         if self.min_overall_size > self.max_overall_size: self.min_overall_size, self.max_overall_size = self.max_overall_size, self.min_overall_size
         self.lock_dynamic_limit = lock_dynamic_limit
+        self.incremental_min_delta = int(incremental_min_delta)
+        self.incremental_max_delta = int(incremental_max_delta)
 
         self.stats_file_path = stats_file_path
         self.graphics_file_path = graphics_file_path
@@ -2503,8 +2507,43 @@ class Engine:
 
                     retrie_cnt.append(rcnt)
                 else:
-                    indiv_temp, _, plist = self.selection()
-                    member_depth, member_nodes = indiv_temp.get_depth()
+                    if self.bloat_control == 'incremental':
+                        depth_mode = self.bloat_mode == 'depth'
+                        upper_bound = min(self.max_tree_depth, self.dynamic_limit + self.incremental_max_delta)
+                        lower_bound = max(self.dynamic_limit + self.incremental_min_delta, self.initial_dynamic_limit)
+
+                        lower_int = math.ceil(lower_bound)
+                        upper_int = math.floor(upper_bound)
+
+                        if lower_int > upper_int:  # window outside [initial_dynamic_limit, max_tree_depth]: use the lower value
+                            limit_value = int(math.floor(min(lower_bound, upper_bound)))
+                        elif lower_int == upper_int:
+                            limit_value = lower_int
+                        else:
+                            limit_value = self.engine_rng.randint(lower_int, upper_int)
+                        rcnt = 0
+                        indiv_temp = None
+                        parent = None
+                        plist = []
+                        while rcnt < self.max_retries:
+                            cand, parent, plist = self.selection()
+                            candidate_depth, candidate_nodes = cand.get_depth()
+                            candidate_size = candidate_depth if depth_mode else candidate_nodes
+                            if candidate_size <= limit_value:
+                                indiv_temp = cand
+                                member_depth = candidate_depth
+                                member_nodes = candidate_nodes
+                                break
+                            rcnt += 1
+                        if indiv_temp is None:
+                            indiv_temp = parent['tree']
+                            member_depth = parent['depth']
+                            member_nodes = parent['nodes']
+                            if plist is None or len(plist) == 0:
+                                plist = [parent]
+                    else:
+                        indiv_temp, _, plist = self.selection()
+                        member_depth, member_nodes = indiv_temp.get_depth()
                 temp_population.append(
                     new_individual(indiv_temp, fitness=0, depth=member_depth, nodes=member_nodes, valid=False,
                                    parents=plist))
@@ -2579,7 +2618,7 @@ class Engine:
 
                                 # only update the dynamic limit when the individual improves the best fitness
                                 if (self.bloat_control == 'very heavy') or (
-                                        (self.bloat_control == 'heavy') and (sizeind >= self.initial_dynamic_limit)):
+                                        self.bloat_control in ['heavy', 'incremental'] and (sizeind >= self.initial_dynamic_limit)):
 
                                     if self.lock_dynamic_limit:
                                         temp_limit = sizeind
